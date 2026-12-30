@@ -1,0 +1,134 @@
+raise SystemExit('Bench template only. Review README.md before use.')
+import ctypes as c
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import time
+TEC=Path('/sys/class/drm/@TARGET@')
+LG=Path('/sys/class/drm/@AUX@')
+BUS=Path('@BUS@')
+committed=False
+def verify():
+    if (TEC/'ddc').resolve(strict=True)!=BUS or Path('/sys/class/i2c-dev/@NODE@/device').resolve(strict=True)!=BUS:
+        raise RuntimeError('DDC bus changed')
+    for p,h in [(TEC,'54ec0565574781800096ccb4a881ab12a210bca08d9ece5d3ec561830030f0c3'),
+                (LG,'@AUX_SHA@')]:
+        if ([(p/k).read_text().strip() for k in ('status','enabled','dpms')]!=['connected','enabled','On']
+            or hashlib.sha256((p/'edid').read_bytes()).hexdigest() not in ([h,candidate] if committed and p==TEC else [h])):
+            raise RuntimeError('Unexpected monitor or display state '+p.name)
+
+check_target=verify
+class Message(c.Structure):
+    _fields_ = [('addr', c.c_uint16), ('flags', c.c_uint16), ('length', c.c_uint16), ('buf', c.POINTER(c.c_ubyte))]
+class Transfer(c.Structure):
+    _fields_ = [('messages', c.POINTER(Message)), ('count', c.c_uint32)]
+
+def read_block(fd, start):
+    offset = (c.c_ubyte * 1)(start)
+    data = (c.c_ubyte * 128)()
+    # Only the address pointer is sent, followed by a repeated START and read.
+    messages = (Message*2)(Message(0x50, 0, 1, offset), Message(0x50, 1, 128, data))
+    if fcntl.ioctl(fd, 0x0707, Transfer(messages, 2)) != 2:
+        raise SystemExit('STOP: partial I2C transfer')
+    return bytes(data)
+
+from functools import reduce
+from operator import xor
+def transfer(addr, data):
+    check_target()
+    fcntl.ioctl(fd, 0x0703, addr)
+    read = isinstance(data, int)
+    size = data if read else len(data)
+    buf = (c.c_ubyte * size)()
+    if not read:
+        buf[:] = data
+    msgs = (Message*1)(Message(addr, int(read), size, buf))
+    if fcntl.ioctl(fd, 0x0707, Transfer(msgs, 1)) != 1:
+        raise OSError('incomplete transfer')
+    return bytes(buf)
+start = bytes.fromhex("01 7b 00 14 02")
+chunks = tuple(bytes.fromhex("01 7b 00 15 02 00") + bytes([i,16])
+               for i in range(0,256,16))
+
+import sys
+candidate='63d4bd167c87ef3fa98aa195651930da7006ff40987466dba3f14cce787f60bc'
+expected='54ec0565574781800096ccb4a881ab12a210bca08d9ece5d3ec561830030f0c3'
+ed=Path(__file__).with_name('AXS24BC1-EDID-100Hz.bin').read_bytes()
+if len(ed)!=256 or hashlib.sha256(ed).hexdigest()!=candidate:
+    sys.exit('STOP candidate')
+init=bytes.fromhex('03 7b 00 11 02 01 00')
+parts=tuple(bytes.fromhex('03 7b 00 12 02 00')+bytes([i,16])+ed[i:i+16] for i in range(0,256,16))
+save=bytes.fromhex('03 7b 00 13 02')
+def query(payload):
+    global committed
+    if committed and payload not in (start,*chunks):sys.exit('STOP readback only')
+    if payload not in (start,init,save,*parts,*chunks):sys.exit('STOP allowlist')
+    msg=bytes([0x51,128+len(payload)])+payload
+    time.sleep(.06)
+    if not committed:
+        gate='COMMIT' if payload==save else 'GATE'
+        print(gate,flush=True)
+        if sys.stdin.readline().strip()!=('SAVE100' if gate=='COMMIT' else 'GO'):sys.exit('STOP interlock')
+    if payload==save:committed=True
+    transfer(0x37,msg+bytes([reduce(xor,msg,0x6e)]))
+    time.sleep(.25 if payload==save else .1)
+    frame=transfer(0x37,25 if payload in chunks else 11)
+    n=frame[1]&127
+    if frame[0]!=110 or frame[1]<129 or n+3>len(frame) or reduce(xor,frame[:n+3],80):
+        sys.exit('STOP bad frame '+frame.hex())
+    return frame[2:2+n]
+def expect(q,reply):
+    got=query(q)
+    if got!=reply:sys.exit('STOP unexpected reply '+got.hex(' '))
+def live():
+    verify()
+    fcntl.ioctl(fd,0x0703,0x50)
+    if hashlib.sha256(read_block(fd,0)+read_block(fd,128)).hexdigest()!=expected:
+        sys.exit('STOP live EDID changed')
+def run():
+    live()
+    empty=bytes.fromhex('00 14 02 01 00')
+    expect(start,empty)
+    print('TECNO and LG OK. No saved EDID.',flush=True)
+    expect(init,b'\0\x11\0')
+    print('RAM init OK',flush=True)
+    for i,p in enumerate(parts):
+        expect(p,b'\0\x12\0'+p[5:8])
+        if i%4==3:print('RAM sent',16*(i+1),flush=True)
+    out=bytearray()
+    for p in chunks:
+        got=query(p)
+        if len(got)!=22 or got[:6]!=b'\0\x15\0'+p[5:]:
+            sys.exit('STOP chunk '+got.hex())
+        out.extend(got[6:])
+    print('RAM SHA256',hashlib.sha256(out).hexdigest(),flush=True)
+    if out!=ed:sys.exit('STOP RAM mismatch')
+    print('RAM MATCH 256/256',flush=True)
+    live()
+    try:
+        reply=query(save)
+        print('Save response',reply.hex(' '),flush=True)
+        if reply!=bytes.fromhex('00 13 00'):print('WARNING unexpected save status')
+    except (OSError,SystemExit,RuntimeError) as e:
+        if not committed:raise
+        print('WARNING save reply unclear',e,flush=True)
+    time.sleep(4)
+    fcntl.ioctl(fd,0x0703,0x50)
+    verify()
+    hdmi=read_block(fd,0)+read_block(fd,128)
+    print('HDMI SHA256',hashlib.sha256(hdmi).hexdigest(),'MATCH' if hdmi==ed else 'NOT UPDATED',flush=True)
+    if hdmi!=ed and hashlib.sha256(hdmi).hexdigest()!=expected:sys.exit('STOP unknown display')
+    expect(start,bytes.fromhex('00 14 00 01 00'))
+    for i,p in enumerate(chunks):
+        expect(p,bytes.fromhex('00 15 00')+p[5:]+ed[i*16:i*16+16])
+    print('Saved EDID MATCH 256/256',flush=True)
+    if hdmi!=ed:sys.exit('HDMI still old, DO NOT RETRY')
+    print('PASS stored + HDMI')
+if __name__=='__main__':
+    verify()
+    if sys.argv[1:]==['--check']:sys.exit()
+    if sys.argv[1:] or sys.stdin.isatty():sys.exit('Use wp-save100.py')
+    fd=os.open('/dev/@NODE@',os.O_RDWR)
+    try:run()
+    finally:os.close(fd)

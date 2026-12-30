@@ -1,0 +1,50 @@
+raise SystemExit('Bench template only. Review README.md before use.')
+"""Read-only EDID comparison for this AXS24BC1. No EEPROM data writes."""
+import ctypes as c
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import time
+
+connector = Path('/sys/class/drm/@TARGET@')
+expected = '54ec0565574781800096ccb4a881ab12a210bca08d9ece5d3ec561830030f0c3'
+fixed='63d4bd167c87ef3fa98aa195651930da7006ff40987466dba3f14cce787f60bc'
+labels={expected:'FACTORY',fixed:'FIXED-100Hz'}
+def check_target():
+    if (connector/'status').read_text().strip() != 'connected' or (connector/'ddc').resolve(strict=True) != Path('@BUS@') or Path('/sys/class/i2c-dev/@NODE@/device').resolve(strict=True) != Path('@BUS@'):
+        raise SystemExit('STOP: connector or I2C bus changed')
+    if hashlib.sha256((connector/'edid').read_bytes()).hexdigest() not in labels:
+        raise SystemExit('STOP: display EDID changed')
+
+class Message(c.Structure):
+    _fields_ = [('addr', c.c_uint16), ('flags', c.c_uint16), ('length', c.c_uint16), ('buf', c.POINTER(c.c_ubyte))]
+class Transfer(c.Structure):
+    _fields_ = [('messages', c.POINTER(Message)), ('count', c.c_uint32)]
+
+def read_block(fd, start):
+    offset = (c.c_ubyte * 1)(start)
+    data = (c.c_ubyte * 128)()
+    # Only the address pointer is sent, followed by a repeated START and read.
+    messages = (Message*2)(Message(0x50, 0, 1, offset), Message(0x50, 1, 128, data))
+    if fcntl.ioctl(fd, 0x0707, Transfer(messages, 2)) != 2:
+        raise SystemExit('STOP: partial I2C transfer')
+    return bytes(data)
+
+if __name__=='__main__':
+    check_target()
+    print('DRM', labels.get(hashlib.sha256((connector/'edid').read_bytes()).hexdigest()))
+    results=[]
+    fd=os.open('/dev/@NODE@', os.O_RDONLY)
+    try:
+        fcntl.ioctl(fd,0x0703,0x50)
+        for i in range(3):
+            check_target()
+            data=read_block(fd,0)+read_block(fd,128)
+            digest=hashlib.sha256(data).hexdigest()
+            print('DDC',i+1,labels.get(digest,'UNKNOWN'),digest,'checksums',sum(data[:128])%256,sum(data[128:])%256)
+            results.append(digest)
+            time.sleep(.2)
+    finally:os.close(fd)
+    if len(set(results))!=1 or results[0] not in labels:raise SystemExit('STOP unknown or unstable')
+    print('HDMI x3',labels[results[0]])

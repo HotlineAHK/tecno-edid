@@ -1,0 +1,20 @@
+raise SystemExit('Bench template only. Review README.md before use.')
+"""Receive WPscope lines from this ESP32-S3. No serial commands."""
+import serial, time, sys
+from pathlib import Path
+port='@SERIAL@'
+try:
+    with serial.Serial(port,115200,timeout=1,exclusive=True) as dev:
+        path=Path(__file__).resolve().with_name(time.strftime('WP-%Y%m%d-%H%M%S.log'))
+        print(path,flush=True)
+        with path.open('x',buffering=1) as out:
+            while True:
+                data=dev.readline()
+                if not data:continue
+                line=time.strftime('%H:%M:%S ')+data.decode(errors='replace').strip()
+                print(line,flush=True)
+                print(line,file=out)
+except KeyboardInterrupt:
+    pass
+except (OSError, serial.SerialException) as err:
+    sys.exit(str(err))

@@ -1,0 +1,214 @@
+raise SystemExit('Bench template only. Review README.md before use.')
+"""TECNO AXS24BC1, experimental HDMI/BurnIn reader.
+The controller is switched into ISP and reset at exit. Only SPI 9F and 03.
+No flash writes, erases, status changes, retries or chip scans.
+"""
+import ctypes as c
+import re
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import signal
+import subprocess as sp
+import sys
+import time
+
+LG = Path('/sys/class/drm/@AUX@')
+TEC = Path('/sys/class/drm/@TARGET@')
+LG_ID='@AUX_SHA@'
+TEC_ID='54ec0565574781800096ccb4a881ab12a210bca08d9ece5d3ec561830030f0c3'
+FIX='63d4bd167c87ef3fa98aa195651930da7006ff40987466dba3f14cce787f60bc'
+IDS=(TEC_ID,FIX)
+BUS=Path('@BUS@')
+ONE=['/usr/bin/gdctl','set','-L','-M','@AUX_OUT@','--mode','@AUX_MODE@','--primary']
+BOTH=ONE+['-L','-M','@TARGET_OUT@','--mode','1920x1080@100.000','--right-of','@AUX_OUT@']
+class Msg(c.Structure):
+    _fields_=[('addr',c.c_uint16),('flags',c.c_uint16),('length',c.c_uint16),('buf',c.POINTER(c.c_ubyte))]
+class Xfer(c.Structure):
+    _fields_=[('messages',c.POINTER(Msg)),('count',c.c_uint32)]
+def field(p,k):return (p/k).read_text().strip()
+def digest(data):return hashlib.sha256(data).hexdigest()
+def require(value,why):
+    if not value:raise RuntimeError(why)
+def check(off):
+    require((TEC/'ddc').resolve()==BUS and Path('/sys/class/i2c-dev/@NODE@/device').resolve(strict=True)==BUS,'unexpected DDC bus')
+    require(field(LG,'status')=='connected' and field(LG,'enabled')=='enabled' and field(LG,'dpms')=='On' and digest((LG/'edid').read_bytes())==LG_ID,'LG unavailable')
+    require((field(TEC,'enabled'),field(TEC,'dpms'))==(('disabled','Off') if off else ('enabled','On')),'unexpected TECNO video state')
+    ed=(TEC/'edid').read_bytes()
+    require(not ed or digest(ed) in IDS,'other monitor detected')
+    return field(TEC,'status')=='connected' and bool(ed)
+def stable(off,timeout):
+    until=time.monotonic()+timeout
+    start=None
+    while time.monotonic()<until:
+        if check(off):
+            if start is None:start=time.monotonic()
+            if time.monotonic()-start>=.25:return
+        else:start=None
+        time.sleep(.04)
+    raise RuntimeError('No stable TECNO connection')
+def pair(fd,addr,selector,size):
+    require((addr,selector,size) in [(0x50,0,128),(0x50,128,128),(0x49,0x11,3),(0x49,0x11,128)],'unsupported transfer')
+    a=(c.c_ubyte*1)(selector)
+    b=(c.c_ubyte*size)()
+    m=(Msg*2)(Msg(addr,0,1,a),Msg(addr,1,size,b))
+    require(fcntl.ioctl(fd,0x0707,Xfer(m,2))==2,'short I2C transaction')
+    return bytes(b)
+
+SIZE=524288
+BLOCK=128
+def log(*args):
+    print(*args,file=sys.stderr,flush=True)
+def send(fd,packet):
+    require(packet in (b'MSTAR',b'\x10\x9f',b'\x12',b'\x24') or
+        (len(packet)==5 and packet[:2]==b'\x10\x03' and int.from_bytes(packet[2:],'big') in range(0,SIZE,BLOCK)),
+        'unsupported command')
+    require(os.write(fd,packet)==len(packet),'short command')
+def readspi(fd,offset=None):
+    if offset is None:
+        packet=b'\x10\x9f'
+        n=3
+    else:
+        packet=b'\x10\x03'+offset.to_bytes(3,'big')
+        n=BLOCK
+    send(fd,packet)
+    try:return pair(fd,0x49,0x11,n)
+    finally:send(fd,b'\x12')
+def readpass(fd,index):
+    data=bytearray(SIZE)
+    offsets=range(0,SIZE,BLOCK)
+    for count,off in enumerate(offsets if index==1 else reversed(offsets)):
+        if count%32==0:require(check(True),'display state changed; stopped')
+        try:part=readspi(fd,off)
+        except (OSError,RuntimeError) as err:raise RuntimeError(f'pass {index} at {off:#x}: {err}') from err
+        require(len(part)==BLOCK,'short SPI read')
+        data[off:off+BLOCK]=part
+        if (count+1)%512==0:log(f'Pass {index}: {(count+1)*BLOCK//1024}/512 KiB')
+    log('SHA256',index,digest(data))
+    return bytes(data)
+def probe(fd):
+    fcntl.ioctl(fd,0x0703,0x50)
+    require(digest(pair(fd,0x50,0,128)+pair(fd,0x50,128,128)) in IDS,'live EDID mismatch')
+    fcntl.ioctl(fd,0x0703,0x49)
+    require(os.read(fd,1)==b'\xff','unexpected 0x49 baseline')
+    require(check(True),'TECNO lost before ISP')
+    log('ISP enter')
+    send(fd,b'MSTAR')
+    try:
+        time.sleep(.1)
+        require(check(True),'HDMI state changed after ISP entry')
+        ident=readspi(fd)
+        log('JEDEC:',ident.hex(' ').upper())
+        require(ident==bytes.fromhex('a14013'),'unexpected ID')
+        first=readpass(fd,1)
+        require(len(set(first))>=32 and len(set(first[i:i+BLOCK] for i in range(0,SIZE,BLOCK)))>=64,
+                'empty or repetitive response')
+        second=readpass(fd,2)
+        require(first==second,'different reads; no file saved')
+    finally:
+        send(fd,b'\x24')
+        log('ISP reset requested')
+    return first
+def root():
+    require(os.geteuid()==0 and not sys.stdout.isatty(),'reader needs sudo and a pipe')
+    stable(True,5)
+    fd=os.open('/dev/@NODE@',os.O_RDWR)
+    try:
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        prev=signal.pthread_sigmask(signal.SIG_BLOCK,{signal.SIGINT,signal.SIGTERM,signal.SIGHUP})
+        try:data=probe(fd)
+        finally:signal.pthread_sigmask(signal.SIG_SETMASK,prev)
+    finally:os.close(fd)
+    sys.stdout.buffer.write(data+hashlib.sha256(data).digest())
+def save(payload):
+    data=payload[:SIZE]
+    require(len(payload)==SIZE+32 and hashlib.sha256(data).digest()==payload[SIZE:],'incomplete or corrupt pipe data')
+    name=Path(__file__).resolve().parent/('TECNO-AXS24BC1-'+time.strftime('%Y%m%d-%H%M%S')+'.bin')
+    os.umask(0o077)
+    with name.open('xb') as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    require(name.read_bytes()==data,'file verification failed')
+    print('MATCH 524288 bytes, SHA256',digest(data),flush=True)
+    print('Saved:',name,flush=True)
+    edid=name.with_name('AXS24BC1-HDMI.bin')
+    if edid.is_file():
+        raw=edid.read_bytes()
+        if digest(raw)==TEC_ID:
+            for label,needle in [('HDMI EDID',raw),('base',raw[:128]),('CTA',raw[128:]),('model',b'AXS24BC1')]:
+                pos=data.find(needle)
+                print(label,hex(pos) if pos>=0 else 'no exact match','count',data.count(needle))
+
+def baseline():
+    d=Path(__file__).resolve().parent
+    old=(d/'before.bin').read_bytes()
+    target=(d/'AXS24BC1-EDID-100Hz.bin').read_bytes()
+    require(digest(old)=='@BEFORE_SHA@' and digest(target)==FIX,'reference hash mismatch')
+    return old,target
+
+def compare(data):
+    old,target=baseline()
+    require(len(data)==len(old),'size')
+    factory=old[0x40874:0x40974]
+    print('Compared to before.bin')
+    for label,needle in [('Factory',factory),('Fixed 100 Hz',target),('Fixed CTA',target[128:])]:
+        hits=[hex(m.start()) for m in re.finditer(re.escape(needle),data)]
+        print(label,len(hits),hits[:10])
+    for off in range(0,len(old),4096):
+        a,b=old[off:off+4096],data[off:off+4096]
+        if a==b:continue
+        pos=[off+i for i,(x,y) in enumerate(zip(a,b)) if x!=y]
+        print(f'Sector {off:#07x} changed={len(pos)} first={pos[0]:#07x} last={pos[-1]:#07x}')
+    print('Tags 7F050',old[0x7f050:0x7f053].hex(' '),'->',data[0x7f050:0x7f053].hex(' '))
+    for i,off in enumerate([0x7fe00,0x7ff00,0x70000]):
+        chunk=data[off:off+256]
+        print(f'Slot {i} {off:#07x}', 'FIXED MATCH' if chunk==target else 'unchanged' if chunk==old[off:off+256] else 'OTHER')
+    model=bytearray(old)
+    model[0x7f050]=0x22
+    model[0x7fe00:0x7ff00]=target
+    print('Slot-0 model matches entire AA sector:',model[0x7f000:]==data[0x7f000:])
+    print('Unchanged outside AA and settings journals:',data[:0x7a000]==old[:0x7a000] and data[0x7e000:0x7f000]==old[0x7e000:0x7f000])
+    print('Factory EDID unchanged:',data[0x40874:0x40974]==factory)
+    print('70000 sector unchanged:',data[0x70000:0x71000]==old[0x70000:0x71000])
+    print('Checksum stored',data[0x78ffe:0x79000].hex(), 'calculated',hex(sum(data[:0x70000])&65535))
+def restore():
+    for _ in range(90):
+        if field(TEC,'status')=='connected' and digest((TEC/'edid').read_bytes()) in IDS:
+            time.sleep(.25)
+            if field(TEC,'status')=='connected':break
+        time.sleep(.1)
+    sp.run(BOTH,check=True,timeout=10)
+    time.sleep(2)
+    stable(False,4)
+    print('Both outputs restored. DRM EDID',digest((TEC/'edid').read_bytes()))
+def main():
+    require(os.getuid()!=0,'Launch as normal user')
+    baseline()
+    stable(False,2)
+    for cmd in (ONE,BOTH):sp.run(cmd[:2]+['-V']+cmd[2:],check=True,timeout=6)
+    if sys.argv[1:]==['--check']:
+        print('Layout OK; no I2C access')
+        return
+    require(not sys.argv[1:],'unexpected arguments')
+    sp.run(['/usr/bin/sudo','-v'],check=True)
+    def stop(*args):raise KeyboardInterrupt
+    for s in (signal.SIGHUP,signal.SIGTERM):signal.signal(s,stop)
+    try:
+        sp.run(ONE,check=True,timeout=8)
+        time.sleep(9)
+        print('Experimental HDMI/BurnIn test. The TECNO may freeze or restart.')
+        if input('If LG is working and TECNO is cycling colors, type READ. Press Enter to cancel. ').strip()!='READ':
+            print('Cancelled before ISP')
+            return
+        result=sp.run(['/usr/bin/sudo','-n','/usr/bin/python3','-I','-S',str(Path(__file__).resolve()),'--read-twice'],check=True,stdout=sp.PIPE)
+        save(result.stdout)
+        compare(result.stdout[:SIZE])
+    finally:restore()
+if __name__=='__main__':
+    try:
+        if sys.argv[1:]==['--read-twice']:root()
+        else:main()
+    except (OSError,RuntimeError,sp.SubprocessError,KeyboardInterrupt,EOFError) as err:
+        sys.exit('STOP: '+str(err))

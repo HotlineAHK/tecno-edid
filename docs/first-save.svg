@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="250" viewBox="0 0 1000 250" role="img" aria-labelledby="title desc">
+<title id="title">TECNO AXS24BC1 · First EDID save</title>
+<desc id="desc">The original EDID at 40874 is unchanged. The final 4 KiB sector matches the predicted image. Its marker is 22 and slot zero holds the 256 byte repair.</desc>
+<rect width="1000" height="250" rx="14" fill="#101c29"/>
+<g font-family="monospace" font-size="17" fill="#bcd0df">
+<text x="34" y="39">MT9700  /  SPI NOR</text><text x="965" y="39" text-anchor="end" fill="#62e6c6">4096 / 4096 B MATCH</text>
+<text x="34" y="86" fill="white" font-size="25">0x7F000</text>
+<text x="965" y="86" text-anchor="end" fill="white" font-size="25">0x7FFFF</text>
+<rect x="36" y="104" width="928" height="42" rx="4" fill="#2b4052"/>
+<path stroke="#101c29" stroke-width="2" d="M94 104v42m58 0v-42m58 0v42m58 0v-42m58 0v42m58 0v-42m58 0v42m58 0v-42m58 0v42m58 0v-42m58 0v42m58 0v-42m58 0v42"/>
+<rect x="848" y="104" width="58" height="42" fill="#62e6c6"/>
+<rect x="907" y="105" width="56" height="40" fill="#142534" stroke="#90a6b8" stroke-dasharray="4 4"/>
+<path d="M54 111v57h36" fill="none" stroke="#ffbf70" stroke-width="2"/>
+<text x="100" y="175" fill="#ffbf70">0x7F050 → 22 FF FF</text>
+<path d="M877 147v21h-31" fill="none" stroke="#62e6c6" stroke-width="2"/>
+<text x="832" y="175" text-anchor="end" fill="#62e6c6">EDID · 256 B @ 0x7FE00</text>
+<text x="34" y="223">FACTORY @ 0x40874 · UNCHANGED</text>
+<text x="965" y="223" text-anchor="end">1920 × 1080 · 100 Hz</text>
+</g></svg>

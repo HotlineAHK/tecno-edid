@@ -1,0 +1,109 @@
+raise SystemExit('Bench template only. Review README.md before use.')
+"""Non-root recorder. Only the original two-pass reader runs via sudo."""
+import os,sys,runpy,re,time,datetime,signal,threading,subprocess as sp
+from pathlib import Path
+import serial
+D=Path(__file__).resolve().parent
+reader=D/'tecno-dump.py'
+port='@SERIAL@'
+import hashlib
+def require(ok,msg):
+    if not ok: raise RuntimeError(msg)
+def sha(x):return hashlib.sha256(x).hexdigest()
+require(sha(reader.read_bytes())=='@READER_SHA@','Reader changed')
+r=runpy.run_path(str(reader))
+both=r['BOTH']
+both[both.index('1920x1080@60.000')]='1920x1080@100.000'
+old=(D/'reference.bin').read_bytes()
+require(sha(old)=='@REFERENCE_SHA@','Reference SHA mismatch')
+
+def diff(new,out):
+    require(len(new)==len(old),'Bad length')
+    out('SHA256 new '+sha(new))
+    out('Changed bytes '+str(sum(a!=b for a,b in zip(old,new))))
+    for i in range(0,len(old),4096):
+        a,b=old[i:i+4096],new[i:i+4096]
+        if a!=b:
+            x=[i+j for j in range(4096) if a[j]!=b[j]]
+            out(f'Sector {i:#07x} changed={len(x)} first={x[0]:#07x} last={x[-1]:#07x} tag={a[0]:02X}->{b[0]:02X}')
+    for label,i,j in [('Before journals',0,0x7a000),('EDID sector',0x40000,0x41000),('HDMI EDID',0x40874,0x40974)]:
+        out(label+(' unchanged' if old[i:j]==new[i:j] else ' CHANGED'))
+    for tag,b in [('reference',old),('new',new)]:
+        out(f'{tag} stored={b[0x78ffe:0x79000].hex().upper()} sum60000={sum(b[:0x60000])&65535:04X} sum70000={sum(b[:0x70000])&65535:04X}')
+        for i in range(0x7a000,0x7e000,4096):
+            if b[i]!=0x88:continue
+            entries=[k for k in range(i+1,i+1+47*84,84) if b[k]==0x55 and b[k+80:k+84]==b'\xaa'*4]
+            out(f'{tag} settings tag 88 at {i:#07x}, active candidates '+str([hex(k) for k in entries]))
+
+def main():
+    require(os.getuid()!=0,'Run without sudo')
+    require(sys.argv[1:] in ([],['--check']),'Bad arguments')
+    os.umask(0o077)
+    r['stable'](False,3)
+    for cmd in (r['ONE'],both):sp.run(cmd[:2]+['-V']+cmd[2:],check=True,timeout=6)
+    if sys.argv[1:]:
+        require(Path(port).exists(),'ESP missing')
+        print('Layout 100 Hz, ESP port, reference file and reader OK')
+        return
+    sp.run(['/usr/bin/sudo','-v'],check=True)
+    name=D/time.strftime('WP-ISP-%Y%m%d-%H%M%S.log')
+    print('Log',name,flush=True)
+    with name.open('x',buffering=1) as f,serial.Serial(port,115200,timeout=.25,exclusive=True) as dev:
+        time.sleep(.35)
+        dev.reset_input_buffer()
+        lock=threading.Lock()
+        def out(msg,show=True):
+            with lock:
+                print(datetime.datetime.now().isoformat(timespec='milliseconds'),msg,file=f)
+                if show: print(msg,flush=True)
+        done=threading.Event()
+        stats=[];errors=[];edges=[]
+        def watch():
+            try:
+                while not done.is_set():
+                    line=dev.readline().decode(errors='replace').strip()
+                    if not line:continue
+                    out(line,False)
+                    m=re.fullmatch(r'STATUS ms=(\d+) WP=(\d) hw=(\d+) seen=(\d+) lost=(\d+)',line)
+                    if m:stats.append((time.monotonic(),*map(int,m.groups())))
+                    if line.startswith('EDGE '):edges.append(line)
+            except Exception as e:errors.append(str(e))
+        th=threading.Thread(target=watch,daemon=True);th.start()
+        def stop(*args):raise KeyboardInterrupt
+        for s in (signal.SIGHUP,signal.SIGTERM):signal.signal(s,stop)
+        try:
+            start=time.monotonic();until=start+9
+            while time.monotonic()<until and not errors:
+                if len(stats)>=2 and stats[-1][0]-stats[-2][0]>1.2:break
+                time.sleep(.1)
+            require(len(stats)>=2 and stats[-1][0]-stats[-2][0]>1.2 and not errors,'ESP status missing '+str(errors))
+            out('WP baseline '+str(stats[-1][2:]))
+            try:
+                out('TECNO video off')
+                sp.run(r['ONE'],check=True,timeout=8)
+                time.sleep(9)
+                if input('If LG is working and TECNO is cycling colors, type READ. Press Enter to cancel. ').strip()!='READ':return
+                require(not errors and time.monotonic()-stats[-1][0]<3.5 and stats[-1][2]==0,'ESP absent or WP not low')
+                with sp.Popen(['/usr/bin/sudo','-n','/usr/bin/python3','-I','-S',str(reader),'--read-twice'],stdout=sp.PIPE,stderr=sp.PIPE) as proc:
+                    def progress():
+                        for line in proc.stderr:out('READER '+line.decode(errors='replace').strip())
+                    t=threading.Thread(target=progress);t.start()
+                    try: payload=proc.stdout.read()
+                    finally:t.join()
+                    require(proc.wait()==0,'Reader stopped')
+                r['save'](payload)
+                diff(payload[:524288],out)
+            finally:
+                out('Restore 100 Hz')
+                r['restore']()
+                time.sleep(6)
+        finally:
+            done.set();th.join(2)
+            if stats:
+                a,b=stats[0],stats[-1]
+                out(f'WP whole session: hw_delta={b[3]-a[3]} seen_delta={b[4]-a[4]} lost_delta={b[5]-a[5]} EDGE_lines={len(edges)}')
+                if errors or time.monotonic()-b[0]>4 or any(y[1]<=x[1] or y[0]-x[0]>4 for x,y in zip(stats,stats[1:])):out('WP log possibly incomplete '+str(errors))
+            out('Log '+str(name))
+if __name__=='__main__':
+    try:main()
+    except (OSError,RuntimeError,sp.SubprocessError,KeyboardInterrupt,EOFError) as e:sys.exit('STOP '+str(e))

@@ -1,0 +1,90 @@
+raise SystemExit('Bench template only. Review README.md before use.')
+"""One persistent HDMI EDID save, with ESP logging as an unprivileged user."""
+from pathlib import Path
+import datetime,serial,sys,os,time,subprocess as sp,threading,re,hashlib
+reader=Path(__file__).resolve().with_name('tecno-save100.py')
+dev='@SERIAL@'
+if os.getuid()==0 or sys.argv[1:]:sys.exit('Launch as user without arguments')
+if hashlib.sha256(reader.read_bytes()).hexdigest()!='@READER_SHA@':sys.exit('Reader changed')
+cmd=['/usr/bin/python3','-I','-S',str(reader)]
+sp.run(cmd+['--check'],check=True)
+D=reader.parent
+mark=D/'TECNO-SAVE100.attempt'
+def backup():
+    if mark.exists():sys.exit('STOP previous attempt. Do not retry.')
+    ref=(D/'reference.bin').read_bytes()
+    if hashlib.sha256(ref).hexdigest()!='@REFERENCE_SHA@':sys.exit('STOP reference')
+    p=max(D.glob('TECNO-AXS24BC1-????????-??????.bin'),key=lambda f:f.stat().st_mtime)
+    data=p.read_bytes()
+    if not 0<=time.time()-p.stat().st_mtime<1800 or p.samefile(D/'reference.bin'):sys.exit('STOP fresh two-pass backup required')
+    dig=hashlib.sha256(data).hexdigest()
+    if not any(('SHA256 new '+dig) in x.read_text() for x in D.glob('WP-ISP-*.log') if x.stat().st_mtime>=p.stat().st_mtime):sys.exit('STOP backup log')
+    if hashlib.sha256(ref[:0x7a000]).hexdigest()!='cdba9830814971441db6a6e2f2857df56b9f9f2896fd5e2c6fdd9e8c6b5eb221':sys.exit('STOP firmware mismatch')
+    if len(ref)!=524288 or len(data)!=524288 or data[:0x7a000]!=ref[:0x7a000] or data[0x7f000:]!=bytes([170])+bytes([255])*4095:sys.exit('STOP flash layout or EDID journal changed')
+    return p.name+' '+dig
+base=backup()
+print('Backup verified, slot 0 free',base)
+sp.run(['/usr/bin/sudo','-v'],check=True)
+if input('One persistent EDID write to TECNO. Video may be lost. Is LG working, with WP# connected to GPIO4 and ground shared? Type SAVE100 to write. Press Enter to cancel. ').strip()!='SAVE100':sys.exit()
+os.umask(0o077)
+log=reader.with_name(time.strftime('WP-SAVE100-%Y%m%d-%H%M%S.log'))
+print(log,flush=True)
+with serial.Serial(dev,115200,timeout=.25,exclusive=True) as ser,log.open('x',buffering=1) as f:
+    lock=threading.Lock()
+    def note(s):
+        with lock:
+            line=datetime.datetime.now().isoformat(timespec='milliseconds')+' '+s
+            print(line,file=f)
+            print(line,flush=True)
+    time.sleep(.35)
+    ser.reset_input_buffer()
+    stop=threading.Event()
+    last=[]
+    errors=[]
+    def record():
+        try:
+            while not stop.is_set():
+                s=ser.readline().decode(errors='replace').strip()
+                if not s:continue
+                if 'EDGE' in s:errors.append(s)
+                note(s)
+                m=re.fullmatch(r'STATUS ms=(\d+) WP=(\d) hw=(\d+) seen=(\d+) lost=(\d+)',s)
+                if m:last.append((time.monotonic(),*map(int,m.groups())))
+        except Exception as e:errors.append(str(e))
+    th=threading.Thread(target=record,daemon=True); th.start()
+    try:
+        until=time.monotonic()+8
+        while time.monotonic()<until:
+            if len(last)>=2 and last[-1][0]-last[-2][0]>1.2:break
+            time.sleep(.1)
+        else:sys.exit('ESP status missing')
+        a,b=last[-2:]
+        if a[2:]!=b[2:] or b[2]!=0 or errors:sys.exit('WP not stable LOW')
+        def good():
+            z=last[-1]
+            return not errors and z[2:]==b[2:] and z[1]>=b[1] and time.monotonic()-z[0]<2.8
+        with sp.Popen(['/usr/bin/sudo','-n']+cmd,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.STDOUT,text=True) as p:
+            try:
+                for line in p.stdout:
+                    if line.strip()=='COMMIT':
+                        if not good() or backup()!=base:sys.exit('STOP interlock')
+                        with mark.open('x') as m:
+                            m.write(base+'\n');m.flush();os.fsync(m.fileno())
+                        note('ONE SAVE authorized. Do not retry.')
+                        if not good():sys.exit('STOP WP')
+                        p.stdin.write('SAVE100\n');p.stdin.flush()
+                    elif line.strip()=='GATE':
+                        ok=good()
+                        if not ok:note('STOP WP edge or ESP missing')
+                        p.stdin.write('GO\n' if ok else 'STOP\n')
+                        p.stdin.flush()
+                    else:note(line.strip())
+            finally:p.stdin.close()
+            code=p.wait()
+        time.sleep(8)
+        z=last[-1]
+        note(f'WP final={z[2]} hw_delta={z[3]-b[3]} seen_delta={z[4]-b[4]} lost_delta={z[5]-b[5]}')
+        if any(e for e in errors if not e.startswith('EDGE ')) or z[1]<=b[1] or z[2]!=0 or z[3]<=b[3] or z[3]-b[3]!=z[4]-b[4] or z[5]!=b[5] or time.monotonic()-z[0]>3:sys.exit('WP trace inconclusive. DO NOT RETRY')
+        sys.exit(code)
+    finally:
+        stop.set();th.join(2)

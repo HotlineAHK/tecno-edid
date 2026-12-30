@@ -1,0 +1,105 @@
+raise SystemExit('Bench template only. Review README.md before use.')
+import ctypes as c
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import time
+
+connector = Path('/sys/class/drm/@TARGET@')
+expected = '54ec0565574781800096ccb4a881ab12a210bca08d9ece5d3ec561830030f0c3'
+def check_target():
+    if (connector/'status').read_text().strip() != 'connected' or (connector/'ddc').resolve(strict=True) != Path('@BUS@') or Path('/sys/class/i2c-dev/@NODE@/device').resolve(strict=True) != Path('@BUS@'):
+        raise SystemExit('STOP: connector or I2C bus changed')
+    if hashlib.sha256((connector/'edid').read_bytes()).hexdigest() != expected:
+        raise SystemExit('STOP: display EDID changed')
+
+class Message(c.Structure):
+    _fields_ = [('addr', c.c_uint16), ('flags', c.c_uint16), ('length', c.c_uint16), ('buf', c.POINTER(c.c_ubyte))]
+class Transfer(c.Structure):
+    _fields_ = [('messages', c.POINTER(Message)), ('count', c.c_uint32)]
+
+def read_block(fd, start):
+    offset = (c.c_ubyte * 1)(start)
+    data = (c.c_ubyte * 128)()
+    # Only the address pointer is sent, followed by a repeated START and read.
+    messages = (Message*2)(Message(0x50, 0, 1, offset), Message(0x50, 1, 128, data))
+    if fcntl.ioctl(fd, 0x0707, Transfer(messages, 2)) != 2:
+        raise SystemExit('STOP: partial I2C transfer')
+    return bytes(data)
+
+from functools import reduce
+from operator import xor
+def transfer(addr, data):
+    check_target()
+    fcntl.ioctl(fd, 0x0703, addr)
+    read = isinstance(data, int)
+    size = data if read else len(data)
+    buf = (c.c_ubyte * size)()
+    if not read:
+        buf[:] = data
+    msgs = (Message*1)(Message(addr, int(read), size, buf))
+    if fcntl.ioctl(fd, 0x0707, Transfer(msgs, 1)) != 1:
+        raise OSError('incomplete transfer')
+    return bytes(buf)
+# Only fixed Get VCP requests. No Set VCP, ISP or DBBus.
+start = bytes.fromhex("01 7b 00 14 02")
+chunks = tuple(bytes.fromhex("01 7b 00 15 02 00") + bytes([i,16])
+               for i in range(0,256,16))
+
+def query(payload):
+    if payload not in (b'\x01\x10', start, *chunks):
+        raise SystemExit('STOP request')
+    msg = bytes([0x51, 128+len(payload)]) + payload
+    time.sleep(.06)
+    transfer(0x37,msg+bytes([reduce(xor,msg,0x6e)]))
+    time.sleep(.1)
+    frame=transfer(0x37,25 if payload in chunks else 11)
+    n=frame[1]&127
+    if (frame[0]!=0x6e or frame[1]<128 or n==0 or n+3>len(frame)
+            or reduce(xor,frame[:n+3],0x50)):
+        raise SystemExit('STOP DDC frame '+frame.hex(' '))
+    return frame[2:n+2]
+
+def probe():
+    v=query(b'\x01\x10')
+    if len(v)!=8 or v[:3]!=b'\x02\x00\x10':
+        raise SystemExit('STOP VCP 10 '+v.hex(' '))
+    print('VCP 10 OK',flush=True)
+    data=query(start)
+    print('Get 7B / 14:',data.hex(' '),flush=True)
+    if len(data)!=5 or data[:2]!=b'\x00\x14':
+        raise SystemExit('STOP unexpected service reply')
+    status=data[2]
+    size=int.from_bytes(data[3:],'big')
+    print('status',status,'length',size,flush=True)
+    if status==2 and size==256:
+        print('Service replied. No valid saved HDMI EDID. No chunk requests.')
+        return
+    if status!=0 or size!=256:
+        raise SystemExit('STOP unexpected status or length')
+    out=bytearray()
+    for payload in chunks:
+        part=query(payload)
+        if len(part)!=22 or part[:6]!=b'\x00\x15\x00'+payload[5:]:
+            raise SystemExit('STOP invalid chunk '+part.hex(' '))
+        out.extend(part[6:])
+    digest=hashlib.sha256(out).hexdigest()
+    print('Saved HDMI EDID SHA256',digest,'matches live EDID',digest==expected)
+    print('header',out[:8].hex(),'checksums',sum(out[:128])%256,sum(out[128:])%256)
+
+if __name__=='__main__':
+    check_target()
+    if (connector/'enabled').read_text().strip()!='enabled':
+        raise SystemExit('STOP HDMI disabled')
+    fd=os.open('/dev/@NODE@',os.O_RDWR)
+    try:
+        fcntl.ioctl(fd,0x0703,0x50)
+        if hashlib.sha256(read_block(fd,0)+read_block(fd,128)).hexdigest()!=expected:
+            raise SystemExit('STOP live EDID mismatch')
+        print('TECNO @TARGET@ @NODE@ EDID OK',flush=True)
+        probe()
+    except OSError as e:
+        raise SystemExit('STOP '+str(e))
+    finally:
+        os.close(fd)

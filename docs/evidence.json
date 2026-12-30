@@ -1,0 +1,38 @@
+{
+  "before": "e90fb48a9f241a73f86d0f878fc64ac19f9539cd918f11a6c01864d422e24940",
+  "after": "a6047cf793bde15050109cc30bab60a122c781298a3bfece9b84dd8184fd8b95",
+  "factory_offsets": [
+    "0x40874"
+  ],
+  "fixed_offsets": [
+    "0x7fe00"
+  ],
+  "fixed_cta_offsets": [
+    "0x7fe80"
+  ],
+  "tags_before": "ff ff ff",
+  "tags_after": "22 ff ff",
+  "changed_sectors": {
+    "0x7b000": {
+      "count": 1093,
+      "first": "0x7b151",
+      "last": "0x7b5e8"
+    },
+    "0x7f000": {
+      "count": 250,
+      "first": "0x7f050",
+      "last": "0x7feff"
+    }
+  },
+  "checks": {
+    "empty_before": true,
+    "sector_matches_prediction": true,
+    "factory_unchanged": true,
+    "slot0_exact": true,
+    "slot1_unchanged": true,
+    "wrap_sector_unchanged": true,
+    "other_regions_unchanged": true,
+    "checksum_matches": true
+  },
+  "matches_first_save": true
+}

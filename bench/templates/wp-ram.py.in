@@ -1,0 +1,67 @@
+raise SystemExit('Bench template only. Review README.md before use.')
+"""One RAM read check, with ESP logging as an unprivileged user."""
+from pathlib import Path
+import datetime,serial,sys,os,time,subprocess as sp,threading,re,hashlib
+reader=Path(__file__).resolve().with_name('tecno-ram-only.py')
+dev='@SERIAL@'
+if os.getuid()==0 or sys.argv[1:]:sys.exit('Launch as user without arguments')
+if hashlib.sha256(reader.read_bytes()).hexdigest()!='@READER_SHA@':sys.exit('Reader changed')
+cmd=['/usr/bin/python3','-I','-S',str(reader)]
+sp.run(cmd+['--check'],check=True)
+sp.run(['/usr/bin/sudo','-v'],check=True)
+if input('RAM buffer test without a save command. The TECNO may freeze. If LG is working, type RAM. Press Enter to cancel. ').strip()!='RAM':sys.exit()
+os.umask(0o077)
+log=reader.with_name(time.strftime('WP-RAM-%Y%m%d-%H%M%S.log'))
+print(log,flush=True)
+with serial.Serial(dev,115200,timeout=.25,exclusive=True) as ser,log.open('x',buffering=1) as f:
+    lock=threading.Lock()
+    def note(s):
+        with lock:
+            line=datetime.datetime.now().isoformat(timespec='milliseconds')+' '+s
+            print(line,file=f)
+            print(line,flush=True)
+    time.sleep(.35)
+    ser.reset_input_buffer()
+    stop=threading.Event()
+    last=[]
+    errors=[]
+    def record():
+        try:
+            while not stop.is_set():
+                s=ser.readline().decode(errors='replace').strip()
+                if not s:continue
+                if 'EDGE' in s:errors.append(s)
+                note(s)
+                m=re.fullmatch(r'STATUS ms=(\d+) WP=(\d) hw=(\d+) seen=(\d+) lost=(\d+)',s)
+                if m:last.append((time.monotonic(),*map(int,m.groups())))
+        except Exception as e:errors.append(str(e))
+    th=threading.Thread(target=record,daemon=True); th.start()
+    try:
+        until=time.monotonic()+8
+        while time.monotonic()<until:
+            if len(last)>=2 and last[-1][0]-last[-2][0]>1.2:break
+            time.sleep(.1)
+        else:sys.exit('ESP status missing')
+        a,b=last[-2:]
+        if a[2:]!=b[2:] or b[2]!=0 or errors:sys.exit('WP not stable LOW')
+        def good():
+            z=last[-1]
+            return not errors and z[2:]==b[2:] and z[1]>=b[1] and time.monotonic()-z[0]<2.8
+        with sp.Popen(['/usr/bin/sudo','-n']+cmd,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.STDOUT,text=True) as p:
+            try:
+                for line in p.stdout:
+                    if line.strip()=='GATE':
+                        ok=good()
+                        if not ok:note('STOP WP edge or ESP missing')
+                        p.stdin.write('GO\n' if ok else 'STOP\n')
+                        p.stdin.flush()
+                    else:note(line.strip())
+            finally:p.stdin.close()
+            code=p.wait()
+        time.sleep(8)
+        z=last[-1]
+        note(f'WP final={z[2]} hw_delta={z[3]-b[3]} seen_delta={z[4]-b[4]} lost_delta={z[5]-b[5]}')
+        if not good() or z[1]<=b[1]:sys.exit('WP changed or incomplete trace')
+        sys.exit(code)
+    finally:
+        stop.set();th.join(2)
