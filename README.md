@@ -1,10 +1,20 @@
-# tecno-edid
+# TECNO AXS24BC1 HDMI black screen at boot — EDID repair
 
-**From a 0×0 video mode to a working cold boot. Repairing HDMI on a TECNO AXS24BC1 and Radeon RX 570 while keeping 1080p at 100 Hz.**
+**Our Radeon RX 570 PC would not boot with HDMI connected. We fixed a 0×0 timing in the monitor’s EDID and kept 1080p at 100 Hz.**
 
 [Root cause investigation](docs/analysis.md) · [DDC/CI protocol](docs/protocol.md) · [Lab timeline](docs/timeline.md) · [Flash comparison](docs/evidence.json) · [Bench tools](bench/README.md)
 
-With a TECNO MegaView SE AXS24BC1 connected over HDMI, the machine hung before the bootloader appeared. Booting through a VGA adapter worked. Plugging in HDMI once Fedora was running also worked, even at 100 Hz.
+## Does your PC freeze during POST with HDMI connected?
+
+These were the symptoms on our TECNO MegaView SE AXS24BC1.
+
+- **Black screen before BIOS or UEFI.** No boot logo, no keyboard response and no bootloader on a cold start.
+- **VGA works, HDMI does not.** The same PC booted through an HDMI-to-VGA adapter. A different HDMI cable and a DisplayPort-to-HDMI adapter did not solve it.
+- **HDMI works after boot.** Connecting the monitor once Fedora was running gave us 1920×1080 at 100 Hz.
+
+Start with the [read-only EDID check](#inspect-your-edid). Look for a 54 MHz timing with zero horizontal and vertical totals. If those fields look normal, this case may have a different cause. A black screen alone is not enough to justify a write.
+
+## What fixed it
 
 Both EDID blocks passed their checksums. The last detailed timing descriptor still advertised a 54 MHz pixel clock with **zero active pixels and zero blanking**. An AMD firmware parser reproduced a divide error on that input in emulation.
 
