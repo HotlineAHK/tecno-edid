@@ -37,7 +37,7 @@ Copy the [blank profile](profile.example.json) outside the repository. All value
 | `BUS` | Canonical path of the target connector’s `ddc` link under `/sys/devices`, ending in `i2c-N`. It must match the corresponding i2c-dev device path. |
 | `TARGET_OUT`, `AUX_OUT`, `AUX_MODE` | Two `HDMI-N` names from `gdctl show` and a supported secondary display mode with a decimal refresh rate. The scripts restore the configured dual-display layout. They do not capture your original desktop layout. |
 | `AUX_SHA` | SHA-256 of the secondary display’s full binary EDID. |
-| `SERIAL` | Stable ESP32-S3 path under `/dev/serial/by-id/usb-…`. |
+| `SERIAL` | Leave empty to omit all serial wrappers and persistent writes. Otherwise supply the stable ESP32-S3 path under `/dev/serial/by-id/usb-…`. |
 | `REFERENCE_SHA` | SHA-256 of an independent baseline dump named `reference.bin`. An empty string omits the WP# comparison and save pair. |
 | `BEFORE_SHA` | SHA-256 of the last verified dump taken before the write. Keep a separate copy named `before.bin`. An empty string omits `tecno-after100`. |
 
@@ -49,9 +49,19 @@ python3 -I -S configure.py --profile ~/tecno-local.json --dest ~/tecno-review
 
 Choose a new directory outside the repository. The generator computes dependency hashes after filling in the profile fields. It omits persistent write scripts by default. The `--include-save` flag includes them for review. A new copy does not inherit the previous attempt marker. **Never regenerate scripts to bypass this lock.**
 
-Keep local data alongside the generated scripts. The comparisons use `AXS24BC1-HDMI.bin` and `AXS24BC1-EDID-100Hz.bin`. A dump with WP# logging produces `TECNO-AXS24BC1-YYYYMMDD-HHMMSS.bin` and `WP-ISP-*.log`. The save workflow requires matching hashes, a dump less than 30 minutes old with its log, an empty AA sector, a successful RAM check, user confirmation and stable WP# before the command.
+Keep local data alongside the generated scripts. The comparisons use `AXS24BC1-HDMI.bin` and `AXS24BC1-EDID-100Hz.bin`. A dump with WP# logging produces `TECNO-AXS24BC1-YYYYMMDD-HHMMSS.bin` and `WP-ISP-*.log`. The save workflow requires matching hashes, a dump less than 30 minutes old with a completed WP log, both matching pass hashes and zero recorded WP# activity or losses, an empty AA sector, a successful RAM check, user confirmation and stable WP# before the command.
 
 Authorization creates `TECNO-SAVE100.attempt`. If the reply is lost, the write may already have succeeded. **Do not retry.** Verify the flash contents and the live HDMI EDID separately. In our experiment, the new EDID appeared on HDMI only after disconnecting both power and HDMI and reconnecting them.
+
+## Checking the generated reader
+
+For a standalone firmware dump, leave `SERIAL`, `REFERENCE_SHA` and `BEFORE_SHA` empty. The generated `tecno-dump.py` expects the exact factory EDID. Run this layout check as a desktop user from the generated directory before considering ISP.
+
+```sh
+python3 -I -S tecno-dump.py --check
+```
+
+This checks DRM state and validates GNOME layouts without issuing ISP commands. The standalone reader restores the target at 1080p 60 Hz. The WP comparison wrapper and post-save reader request 1080p 100 Hz. The auxiliary screen keeps the configured mode in all three cases. After repair, use the post-save reader with a verified baseline for comparison. Keep the original attempt marker even when generating a separate read-only directory.
 
 ## Environment and limitations
 

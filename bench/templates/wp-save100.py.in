@@ -10,6 +10,15 @@ cmd=['/usr/bin/python3','-I','-S',str(reader)]
 sp.run(cmd+['--check'],check=True)
 D=reader.parent
 mark=D/'TECNO-SAVE100.attempt'
+def complete_log(text,dig):
+    rows=[line.partition(' ')[2] for line in text.splitlines()]
+    expected=['READER SHA256 1 '+dig, 'READER SHA256 2 '+dig, 'SHA256 new '+dig]
+    hashes=[row for row in rows if row.startswith(('READER SHA256 ', 'SHA256 new '))]
+    summary='WP whole session: hw_delta=0 seen_delta=0 lost_delta=0 EDGE_lines=0'
+    return (hashes==expected and len(rows)>=5 and rows[-2]==summary
+            and rows[-1].startswith('Log ') and 'WP log possibly incomplete' not in text
+            and not any(row.startswith('EDGE ') for row in rows))
+
 def backup():
     if mark.exists():sys.exit('STOP previous attempt. Do not retry.')
     ref=(D/'reference.bin').read_bytes()
@@ -18,7 +27,7 @@ def backup():
     data=p.read_bytes()
     if not 0<=time.time()-p.stat().st_mtime<1800 or p.samefile(D/'reference.bin'):sys.exit('STOP fresh two-pass backup required')
     dig=hashlib.sha256(data).hexdigest()
-    if not any(('SHA256 new '+dig) in x.read_text() for x in D.glob('WP-ISP-*.log') if x.stat().st_mtime>=p.stat().st_mtime):sys.exit('STOP backup log')
+    if not any(complete_log(x.read_text(),dig) for x in D.glob('WP-ISP-*.log') if x.stat().st_mtime>=p.stat().st_mtime):sys.exit('STOP backup log')
     if hashlib.sha256(ref[:0x7a000]).hexdigest()!='cdba9830814971441db6a6e2f2857df56b9f9f2896fd5e2c6fdd9e8c6b5eb221':sys.exit('STOP firmware mismatch')
     if len(ref)!=524288 or len(data)!=524288 or data[:0x7a000]!=ref[:0x7a000] or data[0x7f000:]!=bytes([170])+bytes([255])*4095:sys.exit('STOP flash layout or EDID journal changed')
     return p.name+' '+dig

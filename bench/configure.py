@@ -36,14 +36,14 @@ def render(profile, include_save=False):
         raise ValueError('Expected exactly the fields of profile.example.json')
     for key, pattern in FIELDS.items():
         value = profile[key]
-        if key in ('REFERENCE_SHA', 'BEFORE_SHA') and value == '':
+        if key in ('REFERENCE_SHA', 'BEFORE_SHA', 'SERIAL') and value == '':
             continue
         if not isinstance(value, str) or not re.fullmatch(pattern, value) or '..' in value:
             raise ValueError('Missing or invalid field ' + key)
     if profile['TARGET'] == profile['AUX'] or profile['TARGET_OUT'] == profile['AUX_OUT']:
         raise ValueError('Two distinct monitors required')
-    if include_save and not profile['REFERENCE_SHA']:
-        raise ValueError('Reference hash required for save templates')
+    if include_save and not (profile['REFERENCE_SHA'] and profile['SERIAL']):
+        raise ValueError('Reference hash and serial device required for save templates')
     values = dict(profile, NODE=Path(profile['BUS']).name)
     scripts = {}
     files = (HERE / 'templates').glob('*.py.in')
@@ -54,12 +54,14 @@ def render(profile, include_save=False):
             raise ValueError('Missing template guard in ' + name)
         if name in RESTRICTED and not include_save:
             continue
-        if any(not values[k] for k in ('REFERENCE_SHA', 'BEFORE_SHA') if f'@{k}@' in template):
+        if any(not values[k] for k in ('REFERENCE_SHA', 'BEFORE_SHA', 'SERIAL') if f'@{k}@' in template):
             continue
         subst = dict(values)
         if name in PAIRS:
             subst['READER_SHA'] = hashlib.sha256(scripts[PAIRS[name]]).hexdigest()
         code = TOKEN.sub(lambda m: subst[m[1]], template[len(GUARD):])
+        if TOKEN.search(code):
+            raise ValueError('Unresolved placeholder in ' + name)
         compile(code, name, 'exec')
         scripts[name] = code.encode('utf-8')
     return scripts

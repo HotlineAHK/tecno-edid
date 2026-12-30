@@ -13,7 +13,9 @@ def sha(x):return hashlib.sha256(x).hexdigest()
 require(sha(reader.read_bytes())=='@READER_SHA@','Reader changed')
 r=runpy.run_path(str(reader))
 both=r['BOTH']
-both[both.index('1920x1080@60.000')]='1920x1080@100.000'
+mode_index=both.index('@TARGET_OUT@')+2
+require(both[mode_index-1:mode_index+1]==['--mode','1920x1080@60.000'],'Unexpected target layout')
+both[mode_index]='1920x1080@100.000'
 old=(D/'reference.bin').read_bytes()
 require(sha(old)=='@REFERENCE_SHA@','Reference SHA mismatch')
 
